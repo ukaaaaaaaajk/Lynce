@@ -58,10 +58,10 @@ with header_container:
         pass # Streamlit сам все перерисует
 
 # Устанавливаем состояние боковой панели на основе session_state
-st.set_option('deprecation.showPyplotGlobalUse', False)
+
 if st.session_state.sidebar_state == "expanded":
      st.sidebar.markdown(f"## 👤 Профиль")
-     st.sidebar.markdown("---")чч
+     st.sidebar.markdown("---")
      # Меню из твоего макета (image_2.png)
      st.sidebar.button("Профиль", use_container_width=True)
      st.sidebar.button("Помодоро таймер", use_container_width=True)
