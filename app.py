@@ -61,7 +61,7 @@ with header_container:
 st.set_option('deprecation.showPyplotGlobalUse', False)
 if st.session_state.sidebar_state == "expanded":
      st.sidebar.markdown(f"## 👤 Профиль")
-     st.sidebar.markdown("---")
+     st.sidebar.markdown("---")чч
      # Меню из твоего макета (image_2.png)
      st.sidebar.button("Профиль", use_container_width=True)
      st.sidebar.button("Помодоро таймер", use_container_width=True)
