@@ -1,0 +1,4 @@
+venv/
+__pycache__/
+*.csv
+!data/ml_ready_dataset_v4_final.csv
