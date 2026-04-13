@@ -6,10 +6,10 @@ Uses LightGBM trained on Lynce_Dataset01.xlsx to score (task, time_window) pairs
 
 import numpy as np
 import pandas as pd
-import lightgbm as lgb
+import json, os, pickle, warnings
+from sklearn.ensemble import HistGradientBoostingRegressor
 from sklearn.model_selection import train_test_split
 from sklearn.preprocessing import LabelEncoder
-import pickle, os, warnings
 warnings.filterwarnings("ignore")
 
 DATA_PATH = os.path.join(os.path.dirname(__file__), "Lynce_Dataset01.xlsx")
@@ -77,13 +77,11 @@ def train_model(force: bool = False):
         X, y, test_size=0.15, random_state=42
     )
 
-    model = lgb.LGBMRegressor(
-        n_estimators=400,
+    model = HistGradientBoostingRegressor(
+        max_iter=400,
         learning_rate=0.05,
-        num_leaves=63,
+        max_leaf_nodes=63,
         random_state=42,
-        n_jobs=-1,
-        verbosity=-1,
     )
     model.fit(X_train, y_train)
 
@@ -96,11 +94,16 @@ def train_model(force: bool = False):
 
 
 def load_model():
-    with open(MODEL_PATH, "rb") as f:
-        model = pickle.load(f)
-    with open(ENCODERS_PATH, "rb") as f:
-        encoders = pickle.load(f)
-    return model, encoders
+    try:
+        with open(MODEL_PATH, "rb") as f:
+            model = pickle.load(f)
+        if not isinstance(model, HistGradientBoostingRegressor):
+            raise TypeError("Stale model — retraining")
+        with open(ENCODERS_PATH, "rb") as f:
+            encoders = pickle.load(f)
+        return model, encoders
+    except Exception:
+        return train_model(force=True)
 
 
 # ── Feature vector builder ──────────────────────────────────────────────────
@@ -230,26 +233,102 @@ def schedule_tasks(
     return results
 
 
-# ── LLM fallback for duration estimate ─────────────────────────────────────
-def estimate_duration_units(task_name: str, task_type: str) -> int:
+# ── LLM task analysis via Ollama ────────────────────────────────────────────
+OLLAMA_URL = "http://localhost:11434"
+
+_ANALYZE_PROMPT = (
+    "You are a task classifier. Return ONLY a JSON object with these fields:\n"
+    "task_type (one of: deep_work/learning/creative/meeting/communication/admin/physical/maintenance), "
+    "cog_load (float 1-10), phys_load (float 1-10), creat_level (float 1-10), "
+    "goal_alignment (float 1-10), duration_units (int 1-16, each unit=15 min).\n"
+    "Task: \"{task}\"\nJSON:"
+)
+
+
+def llm_analyze_task(task_name: str, model: str = "qwen2.5:1.5b") -> dict:
     """
-    Simple rule-based fallback (replace with LLM call if API key available).
-    Returns duration in 15-min units.
+    Use a local Ollama model (Qwen 2.5 by default) to infer task parameters.
+    Falls back to keyword heuristics if Ollama is not running or errors out.
     """
-    name_lower = task_name.lower()
-    heuristics = {
-        "deep_work":     8,   # 2 h
-        "learning":      6,   # 1.5 h
-        "meeting":       4,   # 1 h
-        "creative":      6,
-        "communication": 2,   # 30 min
-        "admin":         2,
-        "physical":      4,
-        "maintenance":   2,
-    }
-    base = heuristics.get(task_type, 4)
-    if any(kw in name_lower for kw in ["quick", "brief", "short", "check"]):
-        base = max(1, base // 2)
-    elif any(kw in name_lower for kw in ["deep", "long", "full", "review", "plan"]):
-        base = base + 2
-    return base
+    try:
+        import requests
+        resp = requests.post(
+            f"{OLLAMA_URL}/api/generate",
+            json={
+                "model":  model,
+                "prompt": _ANALYZE_PROMPT.format(task=task_name),
+                "stream": False,
+                "format": "json",
+            },
+            timeout=30,
+        )
+        resp.raise_for_status()
+        raw = resp.json().get("response", "{}")
+        return json.loads(raw)
+    except Exception:
+        return _heuristic_params(task_name)
+
+
+def check_ollama(model: str = "qwen2.5:1.5b") -> bool:
+    """Return True if Ollama is reachable and the requested model is pulled."""
+    try:
+        import requests
+        r = requests.get(f"{OLLAMA_URL}/api/tags", timeout=2)
+        if r.status_code != 200:
+            return False
+        pulled = [m["name"] for m in r.json().get("models", [])]
+        base   = model.split(":")[0]
+        return any(base in m for m in pulled)
+    except Exception:
+        return False
+
+
+def _heuristic_params(task_name: str) -> dict:
+    n = task_name.lower()
+    if any(k in n for k in ["meet", "call", "sync", "standup", "interview"]):
+        return {"task_type": "meeting",       "cog_load": 4.0, "phys_load": 1.0,
+                "creat_level": 2.0, "goal_alignment": 6.0, "duration_units": 4}
+    if any(k in n for k in ["code", "build", "implement", "design", "write",
+                              "research", "develop", "architecture"]):
+        return {"task_type": "deep_work",     "cog_load": 8.0, "phys_load": 1.0,
+                "creat_level": 6.0, "goal_alignment": 8.0, "duration_units": 8}
+    if any(k in n for k in ["gym", "run", "workout", "walk", "exercise", "sport"]):
+        return {"task_type": "physical",      "cog_load": 2.0, "phys_load": 8.0,
+                "creat_level": 1.0, "goal_alignment": 7.0, "duration_units": 4}
+    if any(k in n for k in ["email", "slack", "message", "reply", "chat"]):
+        return {"task_type": "communication", "cog_load": 3.0, "phys_load": 1.0,
+                "creat_level": 2.0, "goal_alignment": 4.0, "duration_units": 2}
+    if any(k in n for k in ["learn", "study", "read", "course", "book", "tutorial"]):
+        return {"task_type": "learning",      "cog_load": 7.0, "phys_load": 1.0,
+                "creat_level": 3.0, "goal_alignment": 8.0, "duration_units": 6}
+    if any(k in n for k in ["draw", "paint", "create", "art", "music", "brainstorm"]):
+        return {"task_type": "creative",      "cog_load": 6.0, "phys_load": 1.0,
+                "creat_level": 9.0, "goal_alignment": 7.0, "duration_units": 6}
+    return {"task_type": "admin",             "cog_load": 4.0, "phys_load": 1.0,
+            "creat_level": 2.0, "goal_alignment": 5.0, "duration_units": 4}
+
+
+# ── Free window computation ──────────────────────────────────────────────────
+def compute_free_windows(wake_hour: float, sleep_hour: float,
+                         planned_tasks: list) -> list:
+    """
+    Return free time slots between wake_hour and sleep_hour,
+    excluding all planned task blocks.
+    """
+    occupied = sorted([(t["start"], t["end"]) for t in planned_tasks])
+    merged: list[list] = []
+    for s, e in occupied:
+        if merged and s <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], e)
+        else:
+            merged.append([s, e])
+
+    free = []
+    cur = wake_hour
+    for s, e in merged:
+        if s > cur + 0.25:
+            free.append({"start": cur, "end": s})
+        cur = max(cur, e)
+    if sleep_hour > cur + 0.25:
+        free.append({"start": cur, "end": sleep_hour})
+    return free
